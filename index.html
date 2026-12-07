@@ -13,7 +13,7 @@
       http-equiv="Content-Security-Policy"
       content="default-src * 'unsafe-inline' 'unsafe-eval' data: blob:;"
     />
-    <title>青竹蜂云剑阵 · 七十二口</title>
+    <title>青竹蜂云剑阵 · 新引擎版（测试）</title>
 
     <!-- Babel for in-browser JSX compilation -->
     <script src="https://unpkg.com/@babel/standalone@7.26.4/babel.min.js"></script>
@@ -90,6 +90,1243 @@
   <body>
     <div id="root"></div>
 
+    <script>
+/* hand-gesture-kit 判定引擎（MIT © abouchedidxcode/open-source-hands，汉化版同源） */
+var GestureKit = (function(exports) {
+	Object.defineProperty(exports, Symbol.toStringTag, { value: "Module" });
+	//#region src/kit/oneEuro.ts
+	/**
+	* Tuned for the hand cursor in screen units (0..1) at 25–60 Hz tracking.
+	* MediaPipe jitter at rest is ~0.003–0.006 screen units; at 30 Hz
+	* minCutoff 1.1 Hz gives alpha ≈ 0.19 which removes it, while a 1 screen/s
+	* swipe pushes the cutoff to ~6.6 Hz (≈ 25 ms lag).
+	*/
+	const CURSOR_FILTER = {
+		minCutoff: 1.1,
+		beta: 5.5,
+		dCutoff: 1.2
+	};
+	function smoothingAlpha(cutoffHz, dt) {
+		return 1 / (1 + 1 / (2 * Math.PI * cutoffHz) / dt);
+	}
+	/** Largest dt (s) the filter will integrate over; protects against tab stalls. */
+	const MAX_DT = .1;
+	/** Smallest dt (s); protects against duplicate timestamps. */
+	const MIN_DT = 1 / 1e3;
+	var OneEuroFilter = class {
+		params;
+		x = 0;
+		dx = 0;
+		lastT = -1;
+		initialised = false;
+		constructor(params = CURSOR_FILTER) {
+			this.params = params;
+		}
+		/** Filter value `v` sampled at time `t` (seconds). */
+		filter(v, t) {
+			if (!this.initialised) {
+				this.x = v;
+				this.dx = 0;
+				this.lastT = t;
+				this.initialised = true;
+				return v;
+			}
+			let dt = t - this.lastT;
+			this.lastT = t;
+			if (!(dt > MIN_DT)) dt = MIN_DT;
+			if (dt > MAX_DT) dt = MAX_DT;
+			const { minCutoff, beta, dCutoff } = this.params;
+			const rawDx = (v - this.x) / dt;
+			this.dx += smoothingAlpha(dCutoff, dt) * (rawDx - this.dx);
+			const cutoff = minCutoff + beta * Math.abs(this.dx);
+			this.x += smoothingAlpha(cutoff, dt) * (v - this.x);
+			return this.x;
+		}
+		/** Current filtered value (last output). */
+		get value() {
+			return this.x;
+		}
+		/** Current filtered derivative (value units / s). */
+		get derivative() {
+			return this.dx;
+		}
+		get ready() {
+			return this.initialised;
+		}
+		/** Forget history; the next sample passes through unfiltered. */
+		reset() {
+			this.initialised = false;
+			this.dx = 0;
+		}
+		/** Jump to a value without history (e.g. hand re-acquired). */
+		snap(v, t) {
+			this.x = v;
+			this.dx = 0;
+			this.lastT = t;
+			this.initialised = true;
+		}
+	};
+	//#endregion
+	//#region src/kit/features.ts
+	/** Joint chains per finger (thumb … pinky), each starting at the wrist. */
+	const CHAINS = [
+		[
+			0,
+			1,
+			2,
+			3,
+			4
+		],
+		[
+			0,
+			5,
+			6,
+			7,
+			8
+		],
+		[
+			0,
+			9,
+			10,
+			11,
+			12
+		],
+		[
+			0,
+			13,
+			14,
+			15,
+			16
+		],
+		[
+			0,
+			17,
+			18,
+			19,
+			20
+		]
+	];
+	/** Bend (radians) that counts as fully curled / fully straight. Tuned on MediaPipe world landmarks. */
+	const FINGER_BEND = {
+		straight: .45,
+		curled: 3.1
+	};
+	const THUMB_BEND = {
+		straight: .35,
+		curled: 1.5
+	};
+	const clamp01 = (v) => v < 0 ? 0 : v > 1 ? 1 : v;
+	const smooth = (e0, e1, x) => {
+		const t = clamp01((x - e0) / (e1 - e0));
+		return t * t * (3 - 2 * t);
+	};
+	const sub = (a, b) => ({
+		x: a.x - b.x,
+		y: a.y - b.y,
+		z: a.z - b.z
+	});
+	const dot = (a, b) => a.x * b.x + a.y * b.y + a.z * b.z;
+	const len = (a) => Math.sqrt(dot(a, a));
+	const cross = (a, b) => ({
+		x: a.y * b.z - a.z * b.y,
+		y: a.z * b.x - a.x * b.z,
+		z: a.x * b.y - a.y * b.x
+	});
+	const dist = (a, b) => len(sub(a, b));
+	/** Bend at joint b: 0 when a-b-c is a straight line, π when folded back. */
+	function bend(a, b, c) {
+		const u = sub(b, a), v = sub(c, b);
+		const lu = len(u), lv = len(v);
+		if (lu < 1e-9 || lv < 1e-9) return 0;
+		return Math.acos(Math.max(-1, Math.min(1, dot(u, v) / (lu * lv))));
+	}
+	const unit2 = (x, y) => {
+		const l = Math.hypot(x, y) || 1;
+		return {
+			x: x / l,
+			y: y / l
+		};
+	};
+	const angle2 = (a, b) => Math.acos(Math.max(-1, Math.min(1, a.x * b.x + a.y * b.y)));
+	/**
+	* 3D points to measure shapes with: world landmarks when present (true metres, rotation-proof),
+	* else screen landmarks made isotropic.
+	*/
+	function shapePoints(h) {
+		if (h.world && h.world.length === 21) return h.world;
+		const a = h.aspect ?? 16 / 9;
+		return h.landmarks.map((p) => ({
+			x: p.x * a,
+			y: p.y,
+			z: p.z * a * .6
+		}));
+	}
+	function computeFeatures(h) {
+		const P = shapePoints(h);
+		const S = h.landmarks;
+		const aspect = h.aspect ?? 16 / 9;
+		const palmLen = Math.max(dist(P[0], P[9]), 1e-6);
+		const curl = [
+			0,
+			0,
+			0,
+			0,
+			0
+		];
+		for (let f = 0; f < 5; f++) {
+			const c = CHAINS[f];
+			if (f === 0) {
+				const b = bend(P[c[1]], P[c[2]], P[c[3]]) + bend(P[c[2]], P[c[3]], P[c[4]]);
+				curl[0] = clamp01((b - THUMB_BEND.straight) / (THUMB_BEND.curled - THUMB_BEND.straight));
+			} else {
+				const b = .5 * bend(P[c[0]], P[c[1]], P[c[2]]) + bend(P[c[1]], P[c[2]], P[c[3]]) + bend(P[c[2]], P[c[3]], P[c[4]]);
+				curl[f] = clamp01((b - FINGER_BEND.straight) / (FINGER_BEND.curled - FINGER_BEND.straight));
+			}
+		}
+		const tOut = Math.min(dist(P[4], P[5]), dist(P[4], P[9]) * 1.15) / palmLen;
+		const thumbOut = smooth(.32, .62, tOut) * (1 - .5 * smooth(.6, 1, curl[0]));
+		const tipGap = [
+			8,
+			12,
+			16,
+			20
+		].map((t) => dist(P[4], P[t]) / palmLen);
+		const dir = (m, t) => unit2((S[t].x - S[m].x) * aspect, S[t].y - S[m].y);
+		const dI = dir(5, 8), dM = dir(9, 12), dR = dir(13, 16), dP = dir(17, 20);
+		const spread = [
+			angle2(dI, dM),
+			angle2(dM, dR),
+			angle2(dR, dP)
+		];
+		const n = cross(sub(P[5], P[0]), sub(P[17], P[0]));
+		const nl = len(n) || 1;
+		const facing = (h.handedness === "Right" ? 1 : -1) * (n.z / nl);
+		const up = unit2((S[9].x - S[0].x) * aspect, S[9].y - S[0].y);
+		return {
+			curl,
+			thumbOut,
+			tipGap,
+			spread,
+			facing,
+			roll: Math.atan2(up.x, -up.y),
+			pointDir: dI,
+			thumbDir: unit2((S[4].x - S[2].x) * aspect, S[4].y - S[2].y),
+			center: {
+				x: (S[0].x + S[5].x + S[9].x + S[13].x + S[17].x) / 5,
+				y: (S[0].y + S[5].y + S[9].y + S[13].y + S[17].y) / 5
+			},
+			size: Math.hypot((S[9].x - S[0].x) * aspect, S[9].y - S[0].y),
+			openness: 1 - (curl[1] + curl[2] + curl[3] + curl[4]) / 4
+		};
+	}
+	//#endregion
+	//#region src/kit/motions.ts
+	const DEFAULT_MOTION = {
+		swipeDist: .2,
+		swipeMs: 380,
+		swipeAxis: 1.8,
+		pushRatio: 1.28,
+		pushMs: 450,
+		pushDrift: .09,
+		circleTurns: .85,
+		circleRadius: .035,
+		circleMs: 1500,
+		waveReversals: 3,
+		waveAmp: .035,
+		waveMs: 1300,
+		twistDeg: 55,
+		twistMs: 600,
+		tapMs: 350,
+		doubleTapMs: 550,
+		throwSpeed: 1.1,
+		holdMs: 800,
+		clapSpeed: .9,
+		clapDist: .2,
+		zoomIn: 1.45,
+		zoomOut: .7,
+		steerDeg: 35,
+		cooldownMs: 650
+	};
+	/** Latest sample at least `ms` old (or the oldest one). */
+	function back(h, now, ms) {
+		for (let i = h.length - 1; i >= 0; i--) if (now - h[i].t >= ms) return h[i];
+		return h[0];
+	}
+	const within = (h, now, ms) => h.filter((s) => now - s.t <= ms);
+	const MOTIONS = [
+		{
+			id: "throw",
+			names: ["throw"],
+			detect: ({ h, now, cfg }) => {
+				if (h.length < 3) return null;
+				const cur = h[h.length - 1];
+				if (cur.open < .6) return null;
+				if (!within(h, now, 300).some((s) => s.pose === "fist" || s.pose === "claw")) return null;
+				const old = back(h, now, 120);
+				const dt = (cur.t - old.t) / 1e3;
+				if (dt <= 0) return null;
+				const vx = (cur.x - old.x) / dt, vy = (cur.y - old.y) / dt;
+				if (Math.hypot(vx, vy) < cfg.throwSpeed) return null;
+				return {
+					name: "throw",
+					reset: true,
+					data: {
+						vx: +vx.toFixed(2),
+						vy: +vy.toFixed(2)
+					}
+				};
+			}
+		},
+		{
+			id: "swipe",
+			names: [
+				"swipe-left",
+				"swipe-right",
+				"swipe-up",
+				"swipe-down"
+			],
+			detect: ({ h, now, cfg, busy }) => {
+				const cur = h[h.length - 1], old = back(h, now, cfg.swipeMs);
+				if (now - old.t < cfg.swipeMs * .4) return null;
+				if (busy) return null;
+				if (cur.pose === "fist") return null;
+				const dx = cur.x - old.x, dy = cur.y - old.y;
+				const ax = Math.abs(dx), ay = Math.abs(dy);
+				if (Math.max(ax, ay) < cfg.swipeDist) return null;
+				if (ax > ay * cfg.swipeAxis) return {
+					name: dx < 0 ? "swipe-left" : "swipe-right",
+					reset: true,
+					data: { dist: ax }
+				};
+				if (ay > ax * cfg.swipeAxis) return {
+					name: dy < 0 ? "swipe-up" : "swipe-down",
+					reset: true,
+					data: { dist: ay }
+				};
+				return null;
+			}
+		},
+		{
+			id: "push",
+			names: ["push", "pull"],
+			detect: ({ h, now, cfg }) => {
+				const cur = h[h.length - 1], old = back(h, now, cfg.pushMs);
+				if (now - old.t < cfg.pushMs * .4 || old.size <= 0) return null;
+				if (Math.hypot(cur.x - old.x, cur.y - old.y) > cfg.pushDrift) return null;
+				const r = cur.size / old.size;
+				if (r > cfg.pushRatio) return {
+					name: "push",
+					reset: true,
+					data: { ratio: r }
+				};
+				if (r < 1 / cfg.pushRatio) return {
+					name: "pull",
+					reset: true,
+					data: { ratio: r }
+				};
+				return null;
+			}
+		},
+		{
+			id: "circle",
+			names: ["circle-cw", "circle-ccw"],
+			detect: ({ h, now, cfg }) => {
+				const w = within(h, now, cfg.circleMs);
+				if (w.length < 10) return null;
+				let cx = 0, cy = 0;
+				for (const s of w) {
+					cx += s.x;
+					cy += s.y;
+				}
+				cx /= w.length;
+				cy /= w.length;
+				let r = 0;
+				for (const s of w) r += Math.hypot(s.x - cx, s.y - cy);
+				r /= w.length;
+				if (r < cfg.circleRadius) return null;
+				let turn = 0;
+				for (let i = 1; i < w.length; i++) {
+					let d = Math.atan2(w[i].y - cy, w[i].x - cx) - Math.atan2(w[i - 1].y - cy, w[i - 1].x - cx);
+					if (d > Math.PI) d -= 2 * Math.PI;
+					if (d < -Math.PI) d += 2 * Math.PI;
+					turn += d;
+				}
+				if (Math.abs(turn) < cfg.circleTurns * 2 * Math.PI) return null;
+				return {
+					name: turn > 0 ? "circle-cw" : "circle-ccw",
+					reset: true,
+					data: { radius: r }
+				};
+			}
+		},
+		{
+			id: "wave",
+			names: ["wave", "shake"],
+			detect: ({ h, now, cfg }) => {
+				const w = within(h, now, cfg.waveMs);
+				if (w.length < 8) return null;
+				const reversals = (get) => {
+					let n = 0, dir = 0, hi = get(w[0]), lo = hi;
+					for (const s of w) {
+						const v = get(s);
+						if (v > hi) hi = v;
+						if (v < lo) lo = v;
+						if (dir !== -1 && hi - v > cfg.waveAmp) {
+							if (dir === 1) n++;
+							dir = -1;
+							hi = lo = v;
+						} else if (dir !== 1 && v - lo > cfg.waveAmp) {
+							if (dir === -1) n++;
+							dir = 1;
+							hi = lo = v;
+						}
+					}
+					return n;
+				};
+				const rx = reversals((s) => s.x), ry = reversals((s) => s.y);
+				if (rx >= cfg.waveReversals && rx > ry) return {
+					name: "wave",
+					reset: true,
+					data: { reversals: rx }
+				};
+				if (ry >= cfg.waveReversals && ry > rx) return {
+					name: "shake",
+					reset: true,
+					data: { reversals: ry }
+				};
+				return null;
+			}
+		},
+		{
+			id: "twist",
+			names: ["twist-cw", "twist-ccw"],
+			detect: ({ h, now, cfg }) => {
+				const cur = h[h.length - 1], old = back(h, now, cfg.twistMs);
+				if (now - old.t < cfg.twistMs * .4) return null;
+				let d = cur.roll - old.roll;
+				if (d > Math.PI) d -= 2 * Math.PI;
+				if (d < -Math.PI) d += 2 * Math.PI;
+				if (Math.abs(d) < cfg.twistDeg * Math.PI / 180) return null;
+				if (Math.hypot(cur.x - old.x, cur.y - old.y) > .12) return null;
+				return {
+					name: d > 0 ? "twist-cw" : "twist-ccw",
+					reset: true,
+					data: { degrees: Math.round(d * 180 / Math.PI) }
+				};
+			}
+		},
+		{
+			id: "tap",
+			names: ["tap", "double-tap"],
+			cooldownMs: 0,
+			detect: ({ h, now, cfg, mem }) => {
+				const cur = h[h.length - 1];
+				const closed = mem.closed === 1;
+				if (!closed && cur.pinch > .75) {
+					mem.closed = 1;
+					mem.closedAt = now;
+					return null;
+				}
+				if (closed && cur.pinch < .4) {
+					mem.closed = 0;
+					if (now - mem.closedAt > cfg.tapMs) return null;
+					const dbl = now - (mem.lastTap ?? -1e9) < cfg.doubleTapMs;
+					mem.lastTap = dbl ? -1e9 : now;
+					return { name: dbl ? "double-tap" : "tap" };
+				}
+				return null;
+			}
+		}
+	];
+	//#endregion
+	//#region src/kit/poses.ts
+	/**
+	* Built-in pose library. Each pose is a per-finger rule (thumb, index, middle, ring, pinky) plus
+	* optional soft extras. Scores are a geometric mean of the rule scores, so one badly-wrong finger
+	* sinks the pose. Add your own with `engine.registerPose(def)`.
+	*/
+	const deg = (d) => d * Math.PI / 180;
+	const pinchOf = (f, i = 0) => 1 - smooth(.2, .42, f.tipGap[i]);
+	/** Fingers held together (small gaps), 0..1. */
+	const together = (f, idx) => Math.min(...idx.map((i) => 1 - smooth(deg(12), deg(26), f.spread[i])));
+	/** Thumb and index form an L (angle between their directions), 0..1. */
+	const lShape = (f) => smooth(deg(22), deg(42), Math.acos(Math.max(-1, Math.min(1, f.thumbDir.x * f.pointDir.x + f.thumbDir.y * f.pointDir.y))));
+	const POSES = [
+		{
+			id: "open",
+			name: "张开手掌",
+			emoji: "✋",
+			hint: "五指张开，手掌对着摄像头",
+			fingers: [
+				"ext",
+				"ext",
+				"ext",
+				"ext",
+				"ext"
+			],
+			extra: (f) => 1 - .5 * smooth(.1, -.35, f.facing)
+		},
+		{
+			id: "back",
+			name: "手背",
+			emoji: "🤚",
+			hint: "张开手，把手背对着摄像头",
+			fingers: [
+				"any",
+				"ext",
+				"ext",
+				"ext",
+				"ext"
+			],
+			extra: (f) => smooth(.1, -.35, f.facing),
+			experimental: true
+		},
+		{
+			id: "chop",
+			name: "手刀",
+			emoji: "🔪",
+			hint: "手掌平直、手指并拢，侧立像刀刃一样",
+			fingers: [
+				"any",
+				"ext",
+				"ext",
+				"ext",
+				"ext"
+			],
+			extra: (f) => (1 - smooth(.2, .5, Math.abs(f.facing))) * together(f, [
+				0,
+				1,
+				2
+			]),
+			experimental: true
+		},
+		{
+			id: "fist",
+			name: "握拳",
+			emoji: "✊",
+			hint: "所有手指紧紧握起",
+			fingers: [
+				"any",
+				"curl",
+				"curl",
+				"curl",
+				"curl"
+			],
+			extra: (f) => 1 - .6 * smooth(.55, .9, f.thumbOut)
+		},
+		{
+			id: "claw",
+			name: "爪形",
+			emoji: "🦅",
+			hint: "手指半弯，像抓着一个球",
+			fingers: [
+				"any",
+				"half",
+				"half",
+				"half",
+				"half"
+			],
+			extra: (f) => smooth(.28, .45, f.tipGap[0])
+		},
+		{
+			id: "point",
+			name: "指点",
+			emoji: "☝️",
+			hint: "伸出食指，其余手指弯曲",
+			fingers: [
+				"any",
+				"ext",
+				"curl",
+				"curl",
+				"curl"
+			],
+			extra: (f) => 1 - .45 * f.thumbOut * lShape(f)
+		},
+		{
+			id: "middle",
+			name: "竖中指",
+			emoji: "🖕",
+			hint: "只有中指竖起",
+			fingers: [
+				"any",
+				"curl",
+				"ext",
+				"curl",
+				"curl"
+			]
+		},
+		{
+			id: "victory",
+			name: "胜利手势 / V",
+			emoji: "✌️",
+			hint: "食指和中指竖起成 V 形",
+			fingers: [
+				"any",
+				"ext",
+				"ext",
+				"curl",
+				"curl"
+			],
+			extra: (f) => smooth(deg(9), deg(17), f.spread[0])
+		},
+		{
+			id: "two",
+			name: "双指并拢",
+			emoji: "🫸",
+			hint: "食指和中指竖起并紧贴在一起",
+			fingers: [
+				"any",
+				"ext",
+				"ext",
+				"curl",
+				"curl"
+			],
+			extra: (f) => 1 - smooth(deg(7), deg(14), f.spread[0]),
+			experimental: true
+		},
+		{
+			id: "three",
+			name: "三",
+			emoji: "3️⃣",
+			hint: "食指、中指、无名指竖起，拇指压住小指",
+			fingers: [
+				"notext",
+				"ext",
+				"ext",
+				"ext",
+				"curl"
+			]
+		},
+		{
+			id: "four",
+			name: "四",
+			emoji: "4️⃣",
+			hint: "四根手指竖起，拇指收进手掌",
+			fingers: [
+				"curl",
+				"ext",
+				"ext",
+				"ext",
+				"ext"
+			]
+		},
+		{
+			id: "thumbs-up",
+			name: "点赞",
+			emoji: "👍",
+			hint: "握拳，拇指朝上",
+			fingers: [
+				"ext",
+				"curl",
+				"curl",
+				"curl",
+				"curl"
+			],
+			extra: (f) => smooth(.35, .75, -f.thumbDir.y)
+		},
+		{
+			id: "thumbs-down",
+			name: "点踩",
+			emoji: "👎",
+			hint: "握拳，拇指朝下",
+			fingers: [
+				"ext",
+				"curl",
+				"curl",
+				"curl",
+				"curl"
+			],
+			extra: (f) => smooth(.35, .75, f.thumbDir.y)
+		},
+		{
+			id: "rock",
+			name: "摇滚手势",
+			emoji: "🤘",
+			hint: "食指和小指竖起，中指和无名指弯下",
+			fingers: [
+				"any",
+				"ext",
+				"curl",
+				"curl",
+				"ext"
+			]
+		},
+		{
+			id: "shaka",
+			name: "打电话 / 沙卡",
+			emoji: "🤙",
+			hint: "伸出拇指和小指，其余手指弯曲",
+			fingers: [
+				"ext",
+				"curl",
+				"curl",
+				"curl",
+				"ext"
+			]
+		},
+		{
+			id: "gun",
+			name: "手枪手势 / L",
+			emoji: "👉",
+			hint: "拇指朝上、食指伸出，成 L 形",
+			fingers: [
+				"ext",
+				"ext",
+				"curl",
+				"curl",
+				"curl"
+			],
+			extra: lShape
+		},
+		{
+			id: "pinch",
+			name: "捏合",
+			emoji: "🤏",
+			hint: "拇指指尖和食指指尖碰在一起",
+			fingers: [
+				"any",
+				"notcurl",
+				"any",
+				"any",
+				"any"
+			],
+			extra: (f) => pinchOf(f, 0)
+		},
+		{
+			id: "ok",
+			name: "OK 手势",
+			emoji: "👌",
+			hint: "拇指和食指围成圆圈，其余手指竖起",
+			fingers: [
+				"any",
+				"any",
+				"ext",
+				"ext",
+				"ext"
+			],
+			extra: (f) => pinchOf(f, 0)
+		},
+		{
+			id: "pinch-middle",
+			name: "中指捏合",
+			emoji: "🫰",
+			hint: "拇指指尖和中指指尖碰在一起（打响指预备）",
+			fingers: [
+				"any",
+				"any",
+				"notcurl",
+				"any",
+				"any"
+			],
+			extra: (f) => pinchOf(f, 1) * smooth(.25, .5, f.tipGap[0])
+		},
+		{
+			id: "spock",
+			name: "瓦肯举手礼",
+			emoji: "🖖",
+			hint: "四指竖起，中指和无名指之间分开",
+			fingers: [
+				"any",
+				"ext",
+				"ext",
+				"ext",
+				"ext"
+			],
+			extra: (f) => smooth(deg(14), deg(24), f.spread[1]) * together(f, [0, 2]),
+			experimental: true
+		}
+	];
+	/** Soft score of one finger against one rule. */
+	function ruleScore(rule, curl, thumbOut, thumb) {
+		if (rule === "any") return 1;
+		const ext = thumb ? thumbOut : 1 - smooth(.3, .62, curl);
+		const cur = thumb ? 1 - thumbOut : smooth(.5, .74, curl);
+		switch (rule) {
+			case "ext": return ext;
+			case "curl": return cur;
+			case "notcurl": return 1 - cur;
+			case "notext": return 1 - ext;
+			case "half": return thumb ? 1 : smooth(.15, .32, curl) * (1 - smooth(.62, .8, curl));
+		}
+	}
+	/**
+	* 0..1 match of a pose: √(geometric mean × worst rule), so one clearly wrong finger sinks the pose
+	* while small wobbles everywhere only dent it. Plus a hair for specificity.
+	*/
+	function scorePose(def, f) {
+		let logSum = 0, n = 0, worst = 1;
+		const add = (v) => {
+			const c = Math.max(1e-4, v);
+			logSum += Math.log(c);
+			n++;
+			if (c < worst) worst = c;
+		};
+		for (let i = 0; i < 5; i++) {
+			const r = def.fingers[i];
+			if (r !== "any") add(ruleScore(r, f.curl[i], f.thumbOut, i === 0));
+		}
+		if (def.extra) add(def.extra(f));
+		const g = n ? Math.sqrt(Math.exp(logSum / n) * worst) : 0;
+		return Math.min(1, g * (.93 + .01 * n));
+	}
+	//#endregion
+	//#region src/kit/engine.ts
+	const DEFAULT_POSE = {
+		enter: .62,
+		exit: .42,
+		margin: .08,
+		debounceMs: 70,
+		experimental: true
+	};
+	const DEFAULT_CONFIG = {
+		pose: DEFAULT_POSE,
+		motion: DEFAULT_MOTION,
+		smoothing: {
+			minCutoff: 2.2,
+			beta: 8
+		}
+	};
+	const HISTORY_MS = 1600;
+	/** A hand unseen this long is forgotten (its pose ends). */
+	const LOST_MS = 250;
+	/**
+	* GESTURE ENGINE. Feed it hands every frame; get back stable poses, per-pose scores, continuous
+	* values and discrete events (pose start/end, swipes, circles, taps, claps, …).
+	*
+	*   const engine = new GestureEngine();
+	*   engine.on('swipe-left', (e) => …);
+	*   engine.on('pose', (e) => …);           // every pose start/end
+	*   const frame = engine.update(hands, performance.now());
+	*/
+	var GestureEngine = class {
+		config;
+		/** The latest frame (already updated when event listeners run). */
+		frame = {
+			t: 0,
+			hands: [],
+			twoHand: {
+				present: false,
+				distance: 0,
+				angle: 0,
+				zoom: 1
+			},
+			events: []
+		};
+		poses;
+		motions;
+		tracks = [];
+		nextId = 0;
+		listeners = /* @__PURE__ */ new Map();
+		two = {
+			prevD: -1,
+			clapSpeed: 0,
+			clapCool: 0,
+			grip: "",
+			d0: 0,
+			a0: 0,
+			zoomFired: "",
+			steerFired: "",
+			lastT: 0,
+			busyUntil: 0
+		};
+		constructor(config = {}) {
+			this.config = {
+				pose: {
+					...DEFAULT_POSE,
+					...config.pose
+				},
+				motion: {
+					...DEFAULT_MOTION,
+					...config.motion
+				},
+				smoothing: {
+					...DEFAULT_CONFIG.smoothing,
+					...config.smoothing
+				}
+			};
+			this.poses = [...POSES];
+			this.motions = [...MOTIONS];
+		}
+		/** Add or replace a pose. */
+		registerPose(def) {
+			this.poses = [...this.poses.filter((p) => p.id !== def.id), def];
+		}
+		/** Add or replace a motion detector. */
+		registerMotion(d) {
+			this.motions = [...this.motions.filter((m) => m.id !== d.id), d];
+		}
+		/**
+		* Listen to events. `name` is an event name ('fist', 'swipe-left', 'clap', …), a kind
+		* ('pose' | 'motion' | 'two-hand') or '*' for everything. Returns an unsubscribe function.
+		*/
+		on(name, fn) {
+			let set = this.listeners.get(name);
+			if (!set) this.listeners.set(name, set = /* @__PURE__ */ new Set());
+			set.add(fn);
+			return () => set.delete(fn);
+		}
+		/** Every gesture name the engine can emit (poses + motions + two-hand), for UIs. */
+		get catalog() {
+			return {
+				poses: this.activePoses().map((p) => ({
+					id: p.id,
+					name: p.name,
+					emoji: p.emoji,
+					hint: p.hint,
+					experimental: !!p.experimental
+				})),
+				motions: this.motions.flatMap((m) => m.names),
+				twoHand: [
+					"clap",
+					"zoom-in",
+					"zoom-out",
+					"steer-left",
+					"steer-right"
+				]
+			};
+		}
+		reset() {
+			this.tracks = [];
+			this.two.prevD = -1;
+			this.two.grip = "";
+		}
+		activePoses() {
+			return this.config.pose.experimental ? this.poses : this.poses.filter((p) => !p.experimental);
+		}
+		update(inputs, t) {
+			const events = [];
+			const emit = (e) => events.push(e);
+			const live = this.assign(inputs, t);
+			for (const tr of this.tracks) if (t - tr.lastSeen > LOST_MS) {
+				if (tr.pose) emit({
+					kind: "pose",
+					name: tr.pose,
+					phase: "end",
+					hand: tr.id,
+					t
+				});
+				tr.pose = null;
+			}
+			this.tracks = this.tracks.filter((tr) => t - tr.lastSeen <= LOST_MS);
+			const movers = live.map(([tr]) => tr).filter((tr) => Math.hypot(tr.vel.x, tr.vel.y) > .5);
+			if (movers.length >= 2 && movers[0].vel.x * movers[1].vel.x + movers[0].vel.y * movers[1].vel.y < 0) this.two.busyUntil = t + 300;
+			const busy = t < this.two.busyUntil;
+			const hands = [];
+			for (const [tr, input] of live) hands.push(this.updateHand(tr, input, t, emit, busy));
+			hands.sort((a, b) => a.id - b.id);
+			const twoHand = this.updateTwo(hands, t, emit);
+			this.frame = {
+				t,
+				hands,
+				twoHand,
+				events
+			};
+			for (const e of events) this.dispatch(e);
+			return this.frame;
+		}
+		assign(inputs, t) {
+			const out = [];
+			const free = new Set(this.tracks);
+			const centre = (h) => {
+				const L = h.landmarks;
+				return {
+					x: (L[0].x + L[9].x) / 2,
+					y: (L[0].y + L[9].y) / 2
+				};
+			};
+			for (const h of inputs) {
+				if (h.landmarks.length !== 21 || h.id === void 0) continue;
+				let tr = this.tracks.find((x) => x.id === h.id);
+				if (!tr) {
+					tr = this.newTrack(h, h.id);
+					this.tracks.push(tr);
+				}
+				free.delete(tr);
+				out.push([tr, h]);
+			}
+			for (const h of inputs) {
+				if (h.landmarks.length !== 21 || h.id !== void 0) continue;
+				const c = centre(h);
+				let best = null, bd = .35;
+				for (const tr of free) {
+					const r = tr.result;
+					if (!r) continue;
+					const d = Math.hypot(r.features.center.x - c.x, r.features.center.y - c.y) + (tr.handedness === h.handedness ? 0 : .1);
+					if (d < bd) {
+						bd = d;
+						best = tr;
+					}
+				}
+				if (!best) {
+					best = this.newTrack(h);
+					this.tracks.push(best);
+				}
+				free.delete(best);
+				out.push([best, h]);
+			}
+			for (const [tr] of out) tr.lastSeen = t;
+			return out;
+		}
+		newTrack(h, id) {
+			const s = this.config.smoothing;
+			const mk = () => Array.from({ length: 63 }, () => new OneEuroFilter({
+				minCutoff: s.minCutoff,
+				beta: s.beta,
+				dCutoff: 1
+			}));
+			return {
+				id: id ?? this.nextId++,
+				handedness: h.handedness,
+				lastSeen: 0,
+				filters: mk(),
+				wfilters: mk(),
+				pose: null,
+				poseSince: 0,
+				cand: null,
+				candSince: 0,
+				held: false,
+				hist: [],
+				mem: {},
+				cooldown: {},
+				vel: {
+					x: 0,
+					y: 0
+				},
+				result: null
+			};
+		}
+		updateHand(tr, input, t, emit, busy = false) {
+			const sec = t / 1e3;
+			const filt = (pts, f, scale) => pts.map((p, i) => ({
+				x: f[i * 3].filter(p.x * scale, sec) / scale,
+				y: f[i * 3 + 1].filter(p.y * scale, sec) / scale,
+				z: f[i * 3 + 2].filter(p.z * scale, sec) / scale
+			}));
+			const hand = {
+				...input,
+				landmarks: filt(input.landmarks, tr.filters, 1),
+				world: input.world && input.world.length === 21 ? filt(input.world, tr.wfilters, 10) : void 0
+			};
+			tr.handedness = input.handedness;
+			const f = computeFeatures(hand);
+			const scores = {};
+			let best = null, bestS = 0;
+			for (const p of this.activePoses()) {
+				const s = scorePose(p, f);
+				scores[p.id] = s;
+				if (s > bestS) {
+					bestS = s;
+					best = p.id;
+				}
+			}
+			const cfg = this.config.pose;
+			const cur = tr.pose;
+			const curS = cur ? scores[cur] ?? 0 : 0;
+			let want = cur;
+			if (cur && curS < cfg.exit) want = null;
+			if (best && bestS >= cfg.enter && best !== cur && (!cur || bestS > curS + cfg.margin)) want = best;
+			if (want !== cur) {
+				if (tr.cand !== want) {
+					tr.cand = want;
+					tr.candSince = t;
+				}
+				const need = want === null ? cfg.debounceMs * 1.6 : cfg.debounceMs;
+				if (t - tr.candSince >= need) {
+					if (cur) emit({
+						kind: "pose",
+						name: cur,
+						phase: "end",
+						hand: tr.id,
+						t,
+						data: { heldMs: Math.round(t - tr.poseSince) }
+					});
+					tr.pose = want;
+					tr.poseSince = t;
+					tr.held = false;
+					if (want) emit({
+						kind: "pose",
+						name: want,
+						phase: "start",
+						hand: tr.id,
+						t,
+						data: { score: +bestS.toFixed(2) }
+					});
+				}
+			} else tr.cand = cur;
+			if (tr.pose && !tr.held && t - tr.poseSince >= this.config.motion.holdMs) {
+				tr.held = true;
+				emit({
+					kind: "motion",
+					name: "hold",
+					hand: tr.id,
+					t,
+					data: { pose: tr.pose }
+				});
+			}
+			const pinch = 1 - smooth(.2, .42, f.tipGap[0]);
+			const prev = tr.hist[tr.hist.length - 1];
+			const sample = {
+				t,
+				x: f.center.x,
+				y: f.center.y,
+				size: f.size,
+				roll: f.roll,
+				pose: tr.pose,
+				pinch,
+				open: f.openness
+			};
+			if (prev && t > prev.t) {
+				const dt = (t - prev.t) / 1e3, k = 1 - Math.exp(-dt / .06);
+				tr.vel.x += k * ((sample.x - prev.x) / dt - tr.vel.x);
+				tr.vel.y += k * ((sample.y - prev.y) / dt - tr.vel.y);
+			}
+			tr.hist.push(sample);
+			while (tr.hist.length && t - tr.hist[0].t > HISTORY_MS) tr.hist.shift();
+			for (const d of this.motions) {
+				const mem = tr.mem[d.id] ??= {};
+				const hit = d.detect({
+					h: tr.hist,
+					now: t,
+					cfg: this.config.motion,
+					mem,
+					busy
+				});
+				if (!hit) continue;
+				const cd = d.cooldownMs ?? this.config.motion.cooldownMs;
+				if (t < (tr.cooldown[d.id] ?? 0)) continue;
+				tr.cooldown[d.id] = t + cd;
+				emit({
+					kind: "motion",
+					name: hit.name,
+					hand: tr.id,
+					t,
+					data: hit.data
+				});
+				if (hit.reset) tr.hist = [sample];
+			}
+			const res = {
+				id: tr.id,
+				handedness: tr.handedness,
+				features: f,
+				pose: tr.pose,
+				confidence: tr.pose ? scores[tr.pose] ?? 0 : 0,
+				scores,
+				heldMs: tr.pose ? t - tr.poseSince : 0,
+				velocity: { ...tr.vel },
+				pinch,
+				landmarks: hand.landmarks
+			};
+			tr.result = res;
+			return res;
+		}
+		updateTwo(hands, t, emit) {
+			const st = this.two, cfg = this.config.motion;
+			const dt = st.lastT ? Math.min(.1, (t - st.lastT) / 1e3) : 0;
+			st.lastT = t;
+			st.clapCool = Math.max(0, st.clapCool - dt);
+			if (hands.length < 2) {
+				st.prevD = -1;
+				st.clapSpeed = 0;
+				st.grip = "";
+				return {
+					present: false,
+					distance: 0,
+					angle: 0,
+					zoom: 1
+				};
+			}
+			const [a, b] = [...hands].sort((p, q) => p.features.center.x - q.features.center.x);
+			const ca = a.features.center, cb = b.features.center;
+			const d = Math.hypot(cb.x - ca.x, cb.y - ca.y);
+			const ang = Math.atan2(cb.y - ca.y, cb.x - ca.x);
+			if (st.prevD >= 0 && dt > 0) st.clapSpeed = Math.max((st.prevD - d) / dt, st.clapSpeed - dt * 6);
+			st.prevD = d;
+			const opens = (h) => h.features.openness > .55;
+			if (st.clapCool <= 0 && opens(a) && opens(b) && d < cfg.clapDist && st.clapSpeed > cfg.clapSpeed) {
+				st.clapCool = 1;
+				st.clapSpeed = 0;
+				emit({
+					kind: "two-hand",
+					name: "clap",
+					t
+				});
+			}
+			const gripOf = (h) => h.pinch > .7 ? "pinch" : h.pose === "fist" ? "fist" : "";
+			const g = gripOf(a) && gripOf(a) === gripOf(b) ? gripOf(a) : "";
+			if (g !== st.grip) {
+				st.grip = g;
+				st.d0 = d;
+				st.a0 = ang;
+				st.zoomFired = "";
+				st.steerFired = "";
+			}
+			let zoom = 1;
+			if (g) {
+				zoom = st.d0 > .001 ? d / st.d0 : 1;
+				if (zoom > cfg.zoomIn && st.zoomFired !== "in") {
+					st.zoomFired = "in";
+					emit({
+						kind: "two-hand",
+						name: "zoom-in",
+						t,
+						data: { zoom: +zoom.toFixed(2) }
+					});
+				}
+				if (zoom < cfg.zoomOut && st.zoomFired !== "out") {
+					st.zoomFired = "out";
+					emit({
+						kind: "two-hand",
+						name: "zoom-out",
+						t,
+						data: { zoom: +zoom.toFixed(2) }
+					});
+				}
+				let da = ang - st.a0;
+				if (da > Math.PI) da -= 2 * Math.PI;
+				if (da < -Math.PI) da += 2 * Math.PI;
+				const lim = cfg.steerDeg * Math.PI / 180;
+				if (da > lim && st.steerFired !== "r") {
+					st.steerFired = "r";
+					emit({
+						kind: "two-hand",
+						name: "steer-right",
+						t,
+						data: { degrees: Math.round(da * 180 / Math.PI) }
+					});
+				}
+				if (da < -lim && st.steerFired !== "l") {
+					st.steerFired = "l";
+					emit({
+						kind: "two-hand",
+						name: "steer-left",
+						t,
+						data: { degrees: Math.round(da * 180 / Math.PI) }
+					});
+				}
+				if (Math.abs(da) < lim * .4) st.steerFired = "";
+			}
+			return {
+				present: true,
+				distance: d,
+				angle: ang,
+				zoom
+			};
+		}
+		dispatch(e) {
+			for (const key of [
+				e.name,
+				e.kind,
+				"*"
+			]) this.listeners.get(key)?.forEach((fn) => fn(e));
+		}
+	};
+	//#endregion
+	exports.DEFAULT_CONFIG = DEFAULT_CONFIG;
+	exports.GestureEngine = GestureEngine;
+	return exports;
+})({});
+
+</script>
     <script type="text/babel" data-type="module">
       import React, { useState, useEffect, useRef, useMemo } from 'react';
       import { createRoot } from 'react-dom/client';
@@ -153,6 +1390,9 @@
         setTracking: (tracking) => set({ isTracking: tracking }),
 
         setGestureMode: (mode) => set({ gestureMode: mode }),
+
+        action: null,
+        setAction: (action) => set({ action }),
 
         updatePath: (pos) => {
           const { pathHistory, lastDirection } = get();
@@ -249,7 +1489,7 @@
                     delegate: 'GPU',
                   },
                   runningMode: 'VIDEO',
-                  numHands: 1,
+                  numHands: 2,
                 }
               );
               console.log('Hand tracking initialized successfully');
@@ -812,6 +2052,14 @@
           const time = clock.getElapsedTime();
           const delta = Math.min(rawDelta || 1 / 60, 1 / 30);
 
+          // v5 招式状态（限时生效）
+          const act = useHandStore.getState().action;
+          const actAge = act ? time - act.at : 1e9;
+          const actDur = act ? (act.name === 'WHEEL' ? 3 : act.name === 'CONVERGE' ? 1.5 : act.name === 'RAIN' ? 1.7 : 0.9) : 0;
+          const actOn = !!act && actAge >= 0 && actAge < actDur;
+          const wheelOn = actOn && act.name === 'WHEEL';
+          const convOn = actOn && act.name === 'CONVERGE';
+
           // 无手势时自动盘旋：使用默认的 LOTUS 模式
           let currentTarget = targetPosition;
           if (!isTracking) {
@@ -829,7 +2077,25 @@
             const vel = velocities.current[i];
             const target = new THREE.Vector3();
 
-            if (gestureMode === 'SHIELD' && isTracking) {
+            if (wheelOn) {
+              // ============ 青竹剑轮（画圈触发，限时） ============
+              const wDir = act.spin || 1;
+              const wTheta = (i / CONFIG.swordCount) * Math.PI * 2 + wDir * actAge * 7.0;
+              const wFade = Math.max(0.15, Math.min(1, actAge / 0.25, (actDur - actAge) / 0.4));
+              const wr = 19 * wFade;
+              target.set(
+                currentTarget.x + Math.cos(wTheta) * wr,
+                currentTarget.y + Math.sin(wTheta) * wr,
+                currentTarget.z + Math.sin(i * 1.7) * 0.6
+              );
+            } else if (convOn && actAge / actDur < 0.45) {
+              // ============ 万剑归宗·收束（拍手触发） ============
+              target.set(
+                act.cx + Math.sin(i * 7.3) * 0.8,
+                act.cy + Math.sin(i * 12.9898) * 2.2,
+                act.cz + Math.cos(i * 7.3) * 0.8
+              );
+            } else if (gestureMode === 'SHIELD' && isTracking) {
               // ============ 护盾模式：球形轨道 ============
               // 使用斐波那契球面均匀分布
               const phi = Math.acos(1 - (2 * (i + 0.5)) / CONFIG.swordCount);
@@ -945,6 +2211,21 @@
                   currentTarget.z + Math.sin(theta) * radius
                 );
               }
+            } else if (gestureMode === 'DUAL' && isTracking) {
+              // ============ 双分剑流（胜利手势）：双盘对转，绕目标缓行 ============
+              const half = i < 36 ? 0 : 1;
+              const j = i % 36;
+              const orbitA = time * 0.35 + half * Math.PI;
+              const dcx = currentTarget.x + Math.cos(orbitA) * 11;
+              const dcy = currentTarget.y + Math.sin(orbitA) * 3.5;
+              const goldenD = Math.PI * (3 - Math.sqrt(5));
+              const rrD = 3 + 10 * Math.sqrt(j / 35);
+              const thD = j * goldenD + time * 2.2 * (half === 0 ? 1 : -1);
+              target.set(
+                dcx + rrD * Math.cos(thD),
+                dcy + rrD * Math.sin(thD),
+                currentTarget.z + Math.sin(time * 2 + j * 0.1) * 0.2
+              );
             } else {
               // ============ 游龙模式 ============
               if (i < 5) {
@@ -989,6 +2270,47 @@
               }
             }
 
+            // v5 招式偏移（突刺/剑雨/横扫/迸发/收束/归宗释放）
+            if (actOn && !wheelOn) {
+              const p = actAge / actDur;
+              if (act.name === 'DART' && (i === 12 || i === 36 || i === 60)) {
+                const sd = Math.sin(Math.PI * p) * 17;
+                target.x += act.dir.x * sd;
+                target.y += act.dir.y * sd;
+                target.z += act.dir.z * sd;
+              } else if (act.name === 'RAIN' && i > 0 && i % 5 === 0) {
+                const lp = (actAge - Math.floor(i / 5) * 0.045) / 0.55;
+                if (lp > 0 && lp < 1) {
+                  const sr = Math.sin(Math.PI * lp) * 17;
+                  target.x += act.dir.x * sr;
+                  target.y += act.dir.y * sr;
+                  target.z += act.dir.z * sr;
+                }
+              } else if (act.name === 'SWEEP') {
+                const lp = p - i * 0.006;
+                if (lp > 0 && lp < 1) {
+                  const ss = Math.sin(Math.PI * lp) * 13;
+                  target.x += act.dir.x * ss;
+                  target.y += act.dir.y * ss;
+                }
+              } else if (act.name === 'BURST' || act.name === 'IMPLODE') {
+                const rx = pos.x - currentTarget.x, ry = pos.y - currentTarget.y, rz = pos.z - currentTarget.z;
+                const rl = Math.hypot(rx, ry, rz) || 1;
+                const sb = Math.sin(Math.PI * p) * (act.name === 'BURST' ? 9 : -7);
+                target.x += (rx / rl) * sb;
+                target.y += (ry / rl) * sb;
+                target.z += (rz / rl) * sb;
+              } else if (act.name === 'CONVERGE' && p >= 0.45) {
+                const lp = (p - 0.45) / 0.55;
+                const rx = target.x - act.cx, ry = target.y - act.cy, rz = target.z - act.cz;
+                const rl = Math.hypot(rx, ry, rz) || 1;
+                const sc = Math.sin(Math.PI * lp) * 7;
+                target.x += (rx / rl) * sc;
+                target.y += (ry / rl) * sc;
+                target.z += (rz / rl) * sc;
+              }
+            }
+
             // 动态速度
             let speed =
               gestureMode === 'SHIELD' ? CONFIG.sprintSpeed : CONFIG.maxSpeed;
@@ -1013,7 +2335,7 @@
             const steer = desired.sub(vel);
             // 护盾和莲花模式下需要更强的控制力
             const steerFactor =
-              gestureMode === 'SHIELD' || gestureMode === 'LOTUS' ? 3 : 1;
+              gestureMode === 'SHIELD' || gestureMode === 'LOTUS' || gestureMode === 'DUAL' || wheelOn || convOn ? 3 : 1;
             steer.clampLength(0, CONFIG.steerForce * delta * steerFactor);
 
             vel.add(steer);
@@ -1056,6 +2378,10 @@
             } else if (gestureMode === 'LOTUS') {
               const outward = pos.clone().sub(currentTarget).normalize();
               lookTarget = pos.clone().add(outward);
+            } else if (gestureMode === 'DUAL' || wheelOn) {
+              const outwardW = pos.clone().sub(currentTarget).normalize();
+              const tangentW = new THREE.Vector3(-outwardW.y, outwardW.x, 0);
+              lookTarget = pos.clone().add(tangentW);
             } else if (gestureMode === 'DAGENG' && isTracking) {
               lookTarget = pos.clone().add(new THREE.Vector3(0, -1, 0));
             } else {
@@ -1779,6 +3105,89 @@
       // ==========================================
       // src/components/HandController.tsx
       // ==========================================
+      // ================= v5 新引擎（hand-gesture-kit） =================
+      // 判定层：逐指打分 + 双阈值防抖 + One Euro 平滑；动作事件（捏合/画圈/滑动/推拉/拍手）触发招式。
+      let kitEngine = null;
+      let kitNowSec = 0;
+      let kitCamera = null;
+
+      function kitFire(name, label, dir, spin) {
+        const st = useHandStore.getState();
+        const c = st.targetPosition;
+        st.setAction({
+          name, label,
+          dir: dir || { x: 0, y: 0, z: 1 },
+          spin: spin || 0,
+          cx: c.x, cy: c.y, cz: c.z,
+          at: kitNowSec,
+          seq: (st.action ? st.action.seq : 0) + 1,
+        });
+        if (name === 'CONVERGE' || name === 'BURST') {
+          FX_STATE.zoomKick = 1;
+          SwordAudio.unlock();
+          SwordAudio.shing();
+        }
+      }
+
+      function kitGetEngine() {
+        if (kitEngine) return kitEngine;
+        try {
+          kitEngine = new window.GestureKit.GestureEngine({
+            pose: { experimental: true },
+          });
+          const dartDir = () => {
+            const st = useHandStore.getState();
+            const c = st.targetPosition;
+            if (kitCamera) {
+              const dx = kitCamera.position.x - c.x;
+              const dy = kitCamera.position.y - c.y;
+              const dz = kitCamera.position.z - c.z;
+              const l = Math.hypot(dx, dy, dz) || 1;
+              return { x: dx / l, y: dy / l, z: dz / l };
+            }
+            return { x: 0, y: 0, z: 1 };
+          };
+          kitEngine.on('tap', () => kitFire('DART', '🤏 弹指飞剑', dartDir()));
+          kitEngine.on('double-tap', () => kitFire('RAIN', '🌧️ 连珠剑雨', dartDir()));
+          kitEngine.on('swipe-left', () => kitFire('SWEEP', '🌪️ 横扫千军', { x: -1, y: 0, z: 0 }));
+          kitEngine.on('swipe-right', () => kitFire('SWEEP', '🌪️ 横扫千军', { x: 1, y: 0, z: 0 }));
+          kitEngine.on('swipe-up', () => kitFire('SWEEP', '🌪️ 横扫千军', { x: 0, y: 1, z: 0 }));
+          kitEngine.on('swipe-down', () => kitFire('SWEEP', '🌪️ 横扫千军', { x: 0, y: -1, z: 0 }));
+          kitEngine.on('circle-cw', () => kitFire('WHEEL', '🌀 青竹剑轮', null, -1));
+          kitEngine.on('circle-ccw', () => kitFire('WHEEL', '🌀 青竹剑轮', null, 1));
+          kitEngine.on('push', () => kitFire('BURST', '💥 蜂云迸发'));
+          kitEngine.on('pull', () => kitFire('IMPLODE', '🌀 蜂云收束'));
+          kitEngine.on('clap', () => kitFire('CONVERGE', '⚡ 万剑归宗'));
+        } catch (e) {
+          console.warn('GestureKit init failed, fallback to legacy detectGesture', e);
+          kitEngine = null;
+        }
+        return kitEngine;
+      }
+
+      function kitUpdateEngine(results, nowSec) {
+        kitNowSec = nowSec;
+        const engine = kitGetEngine();
+        if (!engine) return null;
+        const v = globalVideo;
+        const aspect = v && v.videoWidth ? v.videoWidth / v.videoHeight : 16 / 9;
+        const hArr = results.handedness || results.handednesses || [];
+        const inputs = (results.landmarks || []).map((lm, i) => {
+          let label = 'Right';
+          try {
+            const cats = hArr[i];
+            const nm = cats && cats[0] && (cats[0].categoryName || cats[0].displayName);
+            if (nm === 'Left' || nm === 'Right') label = nm;
+          } catch (e) { /* 用默认 */ }
+          return {
+            landmarks: lm.map((p) => ({ x: 1 - p.x, y: p.y, z: p.z })),
+            handedness: label === 'Left' ? 'Right' : 'Left',
+            aspect,
+          };
+        });
+        return engine.update(inputs, performance.now());
+      }
+
       let lastVideoTime = -1;
 
       function HandController() {
@@ -1808,15 +3217,24 @@
             setTracking(true);
             const lm = results.landmarks[0];
 
-            const detectedGesture = detectGesture(lm);
+            kitCamera = camera;
             const now = clock.getElapsedTime();
+            let detectedGesture;
+            const kitFrame = kitUpdateEngine(results, now);
+            if (kitFrame) {
+              const kitPose = kitFrame.hands.length ? kitFrame.hands[0].pose : null;
+              const POSE_TO_MODE = { fist: 'SHIELD', rock: 'DAGENG', point: 'DRAGON', gun: 'DRAGON', two: 'DRAGON', open: 'LOTUS', victory: 'DUAL' };
+              detectedGesture = (kitPose && POSE_TO_MODE[kitPose]) || currentConfirmedGesture.current;
+            } else {
+              detectedGesture = detectGesture(lm);
+            }
 
             if (detectedGesture !== pendingGesture.current) {
               pendingGesture.current = detectedGesture;
               gestureStartTime.current = now;
             } else {
               const duration = now - gestureStartTime.current;
-              const DELAY_THRESHOLD = 0.25;
+              const DELAY_THRESHOLD = 0.15;
 
               if (
                 duration > DELAY_THRESHOLD &&
@@ -1830,7 +3248,7 @@
             const activeGesture = currentConfirmedGesture.current;
             let targetPoint;
 
-            if (activeGesture === 'SHIELD' || activeGesture === 'LOTUS') {
+            if (activeGesture === 'SHIELD' || activeGesture === 'LOTUS' || activeGesture === 'DUAL') {
               const wrist = lm[0];
               const middleBase = lm[9];
               targetPoint = {
@@ -2055,6 +3473,10 @@
               return '🌸 莲花阵型';
             case 'SHIELD':
               return '🛡️ 护盾阵型';
+            case 'DAGENG':
+              return '🤘 大庚剑阵';
+            case 'DUAL':
+              return '✌️ 双分剑流';
             default:
               return '🐉 游龙阵型';
           }
@@ -2096,6 +3518,15 @@
         const gestureMode = useHandStore((state) => state.gestureMode);
         const isTracking = useHandStore((state) => state.isTracking);
         const [hasError, setHasError] = useState(false);
+        const action = useHandStore((state) => state.action);
+        const [flash, setFlash] = useState('');
+        useEffect(() => {
+          if (action && action.label) {
+            setFlash(action.label);
+            const t = setTimeout(() => setFlash(''), 1400);
+            return () => clearTimeout(t);
+          }
+        }, [action]);
 
         useEffect(() => {
           const timer = setInterval(() => {
@@ -2124,6 +3555,8 @@
           switch (gestureMode) {
             case 'DAGENG':
               return '🤘 结印 · 大庚剑阵';
+            case 'DUAL':
+              return '✌️ 胜利手势 · 双分剑流';
             case 'LOTUS':
               return '🖐️ 张掌 · 莲花现世';
             case 'SHIELD':
@@ -2158,6 +3591,12 @@
               青竹蜂云剑
             </h1>
             <p style={{ fontSize: '14px', opacity: 0.7 }}>{getHint()}</p>
+            {flash ? (
+              <p style={{ fontSize: '22px', color: '#ffd977', marginTop: '6px', textShadow: '0 0 14px #ffaa00' }}>{flash}</p>
+            ) : null}
+            <p style={{ fontSize: '11px', opacity: 0.55, marginTop: '8px' }}>
+              新招式：🤏 捏合 · 弹指飞剑 ｜ 连捏两下 · 连珠剑雨 ｜ 🔃 画圈 · 青竹剑轮 ｜ 👋 横扫 · 横扫千军 ｜ 🫷 前推 · 蜂云迸发 ｜ 👏 双手拍手 · 万剑归宗
+            </p>
           </div>
         );
       }
